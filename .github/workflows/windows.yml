@@ -1,0 +1,35 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build:win
+      - run: npm run test:all
+      - name: Smoke-test the portable executable
+        shell: pwsh
+        run: |
+          $exe = Get-Item dist/AutoCut-Studio-Windows-x64.exe
+          $app = Start-Process -FilePath $exe.FullName -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($app.ExitCode -ne 0) { throw "Portable application exited with code $($app.ExitCode)." }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoCut-Studio-Windows-x64
+          path: dist/AutoCut-Studio-Windows-x64.exe
+          if-no-files-found: error
+          compression-level: 0

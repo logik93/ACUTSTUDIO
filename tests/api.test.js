@@ -10,6 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { FFMPEG_PATH } from '../server/ffmpeg.js';
+import { probe } from '../server/lib/analyze.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -71,6 +73,24 @@ test('GET /api/health reports ffmpeg availability and presets', async () => {
   assert.ok(data.project, 'a project should be returned');
 });
 
+test('POST /api/upload accepts uppercase MTS and analyzes its video stream', async () => {
+  const sample = path.join(SAMPLE_DIR, 'sample-portrait.mp4');
+  const mts = spawnSync(FFMPEG_PATH, [
+    '-v', 'error', '-i', sample, '-t', '3',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-flags', '+ilme+ildct', '-x264-params', 'tff=1',
+    '-c:a', 'ac3', '-f', 'mpegts', '-mpegts_m2ts_mode', '1', 'pipe:1',
+  ], { windowsHide: true });
+  assert.equal(mts.status, 0, mts.stderr.toString());
+  const fd = new FormData();
+  fd.append('videos', new Blob([mts.stdout]), 'recording.MTS');
+  const { status, data } = await json(`${BASE}/api/upload`, { method: 'POST', body: fd });
+  assert.equal(status, 200);
+  assert.equal(data.results[0].ok, true, JSON.stringify(data.results[0]));
+  assert.equal(data.results[0].meta.videoCodec, 'h264');
+  assert.equal(data.results[0].meta.fieldOrder, 'tt');
+  assert.ok(data.results[0].meta.duration > 0);
+});
+
 test('POST /api/upload accepts a video and returns metadata', async () => {
   const sample = path.join(SAMPLE_DIR, 'sample-portrait.mp4');
   assert.ok(fs.existsSync(sample), 'sample video must exist (npm run make-samples)');
@@ -97,6 +117,7 @@ test('POST /api/auto-edit builds a timeline from the uploaded file', async () =>
     await new Promise((r) => setTimeout(r, 400));
   }
   assert.ok(files.length >= 1, 'at least one file should be uploaded');
+  assert.equal(files[0].name, 'recording.MTS');
   assert.ok(files[0].analysis, 'the file should have been analyzed');
   assert.ok(Array.isArray(files[0].analysis.scenes));
   assert.ok(Array.isArray(files[0].analysis.silences));
@@ -108,6 +129,7 @@ test('POST /api/auto-edit builds a timeline from the uploaded file', async () =>
   });
   assert.equal(status, 200);
   assert.equal(data.ok, true);
+  assert.ok(data.timeline.clips.some((clip) => clip.fileId === files[0].id));
   assert.ok(data.timeline.clips.length > 0, 'a timeline should be produced');
   assert.ok(data.timeline.totalDuration > 0);
   assert.equal(data.project.clips.length, data.timeline.clips.length);
@@ -167,6 +189,7 @@ test('POST /api/export produces a real MP4 that ffprobe can read', async () => {
   }
   assert.ok(job, 'a job should be returned');
   assert.equal(job.status, 'done', `export failed: ${job.error}`);
+  assert.match(job.encoder, /^(CPU \(H\.264\)|NVIDIA NVENC|Intel Quick Sync|AMD AMF)$/);
   assert.ok(job.size > 1000, 'the export should not be empty');
   assert.ok(job.duration > 0);
 
@@ -174,6 +197,9 @@ test('POST /api/export produces a real MP4 that ffprobe can read', async () => {
   const file = path.join(PROJECT_ROOT, 'exports', job.fileName);
   assert.ok(fs.existsSync(file), 'the exported file should exist on disk');
   assert.ok(fs.statSync(file).size > 1000);
+  const metadata = await probe(file);
+  assert.equal(metadata.videoCodec, 'h264');
+  assert.equal(metadata.audioCodec, 'aac');
 
   const head = await fetch(`${BASE}${job.output}`, { method: 'GET' });
   assert.equal(head.status, 200);

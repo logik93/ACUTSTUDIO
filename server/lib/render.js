@@ -12,9 +12,10 @@
  * concat filter. Privacy regions are applied to the final composite.
  */
 import path from 'node:path';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { runFfmpeg } from '../ffmpeg.js';
+import { availableHardware, encoderArgs } from './encoders.js';
 import { getPreset } from './presets.js';
 
 export const ASPECTS = {
@@ -113,6 +114,7 @@ export function buildRenderPlan(project, opts = {}) {
 
   clips.forEach((clip, i) => {
     const idx = inputIndex.get(clip.fileId);
+    const file = fileList[idx];
     const S = Math.max(0, clip.start);
     const E = Math.max(S + 0.05, clip.end);
     const L = E - S;
@@ -124,7 +126,9 @@ export function buildRenderPlan(project, opts = {}) {
 
     // ---- video chain ----
     const parts = [];
-    parts.push(`[${idx}:v]trim=start=${fmt(S)}:duration=${fmt(L)}`);
+    const trim = `trim=start=${fmt(S)}:duration=${fmt(L)}`;
+    const interlaced = ['tt', 'bb', 'tb', 'bt'].includes(file.meta?.fieldOrder);
+    parts.push(`[${idx}:v]${interlaced ? 'bwdif=mode=send_frame,' : ''}${trim}`);
     parts.push(`setpts=(PTS-STARTPTS)/${fmt(speed, 4)}`);
     parts.push(`fps=${FPS}`);
     parts.push('tpad=stop_mode=clone:stop_duration=1');
@@ -160,7 +164,6 @@ export function buildRenderPlan(project, opts = {}) {
 
     // ---- audio chain ----
     const aParts = [];
-    const file = fileList.find((f) => f.id === clip.fileId);
     if (file && file.hasAudio === false) {
       aParts.push(`anullsrc=r=48000:cl=stereo`);
       aParts.push(`atrim=duration=${fmt(effDur)}`);
@@ -356,26 +359,46 @@ function regionWindow(region, positions, clips, totalDuration) {
  * Render a project to an MP4 file.
  * @returns {Promise<{ ok: boolean, code: number, stderr: string, totalDuration: number, output: string }>}
  */
-export async function renderProject(project, outputPath, { draft = false, onProgress = null } = {}) {
+export async function renderProject(project, outputPath, { draft = false, hardware = false, onProgress = null } = {}) {
   const plan = buildRenderPlan(project, { draft });
   // A full timeline filter graph can exceed the Windows command-line limit.
   const work = await mkdtemp(path.join(tmpdir(), 'autocut-render-'));
   let res;
+  let encoder = 'CPU (H.264)';
   try {
     const graphPath = path.join(work, 'graph.txt');
     await writeFile(graphPath, plan.filterComplex, 'utf8');
-    const args = [...plan.args, outputPath];
+    const args = [...plan.args];
     args.splice(args.indexOf('-filter_complex'), 2, '-filter_complex_script', graphPath);
-    res = await runFfmpeg(args, {
-      durationSec: plan.totalDuration,
-      onProgress,
-      timeout: draft ? 900000 : 3600000,
-    });
+    const options = { durationSec: plan.totalDuration, onProgress, timeout: draft ? 900000 : 3600000 };
+    const device = hardware ? await availableHardware(plan, draft) : null;
+    const outputDir = await mkdtemp(path.join(path.dirname(outputPath), '.autocut-'));
+    const stagedOutput = path.join(outputDir, 'render.mp4');
+    args.push(stagedOutput);
+    try {
+      if (device) {
+        const hardwareArgs = [...args];
+        const start = args.indexOf('-c:v');
+        const end = args.indexOf('-pix_fmt') + 2;
+        hardwareArgs.splice(start, end - start, ...encoderArgs(device, draft));
+        res = await runFfmpeg(hardwareArgs, options);
+        if (res.failed) {
+          onProgress?.({ percent: 0, outTimeSec: 0 });
+        } else {
+          encoder = device.label;
+        }
+      }
+      if (!res || res.failed) res = await runFfmpeg(args, options);
+      if (!res.failed) await rename(stagedOutput, outputPath);
+    } finally {
+      await rm(outputDir, { recursive: true, force: true });
+    }
   } finally {
     await rm(work, { recursive: true, force: true });
   }
   return {
     ok: !res.failed,
+    encoder,
     code: res.code,
     stderr: res.stderr,
     totalDuration: plan.totalDuration,

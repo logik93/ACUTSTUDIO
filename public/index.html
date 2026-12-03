@@ -35,7 +35,7 @@
           <p><strong>Drop videos here</strong></p>
           <p class="muted">or</p>
           <button id="browseBtn" class="btn btn-ghost">Browse files…</button>
-          <input type="file" id="fileInput" accept="video/mp4,video/quicktime,video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi" multiple hidden />
+          <input type="file" id="fileInput" accept="video/*" multiple hidden />
         </div>
         <div id="fileList" class="file-list"></div>
       </section>
@@ -187,6 +187,6 @@
 
   <div id="toast" class="toast hidden"></div>
 </div>
-<script src="/app.js"></script>
+<script type="module" src="/app.js"></script>
 </body>
 </html>

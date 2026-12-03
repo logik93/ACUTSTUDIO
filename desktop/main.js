@@ -60,13 +60,19 @@ if (!app.requestSingleInstanceLock()) {
     app.on('before-quit', () => server.close());
     await window.loadURL(origin);
     if (smoke) {
-      const ready = await window.webContents.executeJavaScript(`
-        fetch('/api/health').then(response => response.json()).then(health =>
+      const ready = await window.webContents.executeJavaScript(`(async () => {
+        for (let i = 0; i < 50; i++) {
+          if (document.querySelector('#ffmpegBadge')?.classList.contains('badge-ok')) break;
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        return fetch('/api/health').then(response => response.json()).then(health =>
           health.ok && health.ffmpeg && health.ffprobe &&
           health.ffmpegVersion !== 'unknown' &&
           document.documentElement.lang === 'en' &&
+          document.querySelector('#ffmpegBadge')?.classList.contains('badge-ok') &&
+          document.querySelector('#fileInput')?.accept.includes('.mts') &&
           document.querySelector('#btnAutoEdit')?.textContent.includes('Auto Edit'))
-      `);
+      })()`);
       app.exit(ready ? 0 : 1);
     }
   }).catch((error) => {

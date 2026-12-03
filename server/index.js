@@ -4,6 +4,7 @@
  * A single Express server: static UI + local JSON API + FFmpeg worker.
  * Nothing leaves the machine. No cloud, no API keys, no model downloads.
  */
+import { supportsVideoFilename } from '../public/video-formats.js';
 import express from 'express';
 import multer from 'multer';
 import fs from 'node:fs';
@@ -80,7 +81,7 @@ app.get('/api/health', async (req, res) => {
   }
   res.json({
     ok: true,
-    version: '1.0.0',
+    version: '1.1.0',
     ffmpeg: bins.ffmpeg,
     ffprobe: bins.ffprobe,
     ffmpegPath: FFMPEG_PATH,
@@ -92,7 +93,6 @@ app.get('/api/health', async (req, res) => {
 });
 
 // ---------------------------------------------------------------- uploads ---
-const ALLOWED_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi']);
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, UPLOAD_DIR),
   filename: (req, file, cb) => {
@@ -119,13 +119,14 @@ app.post('/api/upload', (req, res) => {
     const results = [];
     for (const f of files) {
       const ext = path.extname(f.originalname).toLowerCase();
-      if (!ALLOWED_EXT.has(ext)) {
+      if (!supportsVideoFilename(f.originalname)) {
         await fsp.unlink(f.path).catch(() => {});
         results.push({ ok: false, name: f.originalname, error: `Unsupported format ${ext}` });
         continue;
       }
       try {
         const meta = await probe(f.path);
+        if (!meta.hasVideo || !meta.duration) throw new Error('No playable video stream found.');
         const record = {
           id: randomUUID(),
           name: f.originalname,
@@ -401,7 +402,7 @@ app.post('/api/export', async (req, res) => {
   jobs.set(jobId, job);
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const outName = `autocut-${project.preset}-${project.aspect.replace(':', 'x')}-${stamp}${draft ? '-draft' : ''}.mp4`;
+  const outName = `autocut-${project.preset}-${project.aspect.replace(':', 'x')}-${stamp}-${jobId.slice(0, 8)}${draft ? '-draft' : ''}.mp4`;
   const outPath = path.join(EXPORT_DIR, outName);
 
   // Reply immediately; the client polls /api/export/:id for progress.
@@ -411,6 +412,7 @@ app.post('/api/export', async (req, res) => {
     try {
       const result = await renderProject(project, outPath, {
         draft,
+        hardware: true,
         onProgress: (p) => {
           job.percent = Math.round(p.percent);
         },
@@ -426,6 +428,7 @@ app.post('/api/export', async (req, res) => {
       job.percent = 100;
       job.output = `/exports/${outName}`;
       job.fileName = outName;
+      job.encoder = result.encoder;
       job.duration = meta ? meta.duration : result.totalDuration;
       job.width = result.width;
       job.height = result.height;

@@ -1,5 +1,5 @@
 /* AutoCut Studio — client */
-'use strict';
+import { supportsVideoFilename, videoExtensions } from './video-formats.js';
 
 const $ = (id) => document.getElementById(id);
 const api = async (url, opts = {}) => {
@@ -187,8 +187,8 @@ async function refreshProject() {
 
 /* ------------------------------------------------------------ upload -- */
 async function uploadFiles(fileList) {
-  const files = Array.from(fileList).filter((f) => /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(f.name));
-  if (!files.length) { toast('Choose an MP4, MOV, M4V, WebM, MKV, or AVI video.', 'err'); return; }
+  const files = Array.from(fileList).filter((file) => supportsVideoFilename(file.name));
+  if (!files.length) { toast('Choose a supported video file, such as MP4, MOV, MKV, MTS, or M2TS.', 'err'); return; }
 
   const fd = new FormData();
   files.forEach((f) => fd.append('videos', f));
@@ -396,7 +396,7 @@ async function exportVideo(draft = false) {
           state.exporting = false;
           $('btnExport').disabled = false;
           $('exportBar').style.width = '100%';
-          $('exportText').textContent = `Done · ${fmtSize(job.size)} · ${fmtTime(job.duration)} · ${job.width}×${job.height}`;
+          $('exportText').textContent = `Done · ${fmtSize(job.size)} · ${fmtTime(job.duration)} · ${job.width}×${job.height} · ${job.encoder}`;
           toast('Export complete. Download it from the export list.', 'ok');
           loadExports();
           // Play back the finished export in the stage.
@@ -622,6 +622,7 @@ function updateStageAspect() {
 
 /* -------------------------------------------------------------- init -- */
 function init() {
+  $('fileInput').accept = ['video/*', ...videoExtensions].join(',');
   $('browseBtn').addEventListener('click', () => $('fileInput').click());
   $('fileInput').addEventListener('change', (e) => { uploadFiles(e.target.files); e.target.value = ''; });
 

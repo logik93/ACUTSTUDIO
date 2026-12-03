@@ -38,6 +38,7 @@ export async function probe(filePath) {
     height: video ? Number(video.height || 0) : 0,
     fps: Number.isFinite(fps) && fps > 0 ? fps : 30,
     hasVideo: !!video,
+    fieldOrder: video?.field_order || null,
     hasAudio: !!audio,
     videoCodec: video ? video.codec_name : null,
     audioCodec: audio ? audio.codec_name : null,

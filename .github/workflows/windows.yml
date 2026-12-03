@@ -56,4 +56,4 @@ jobs:
           gh release create "$RELEASE_TAG" release/AutoCut-Studio-Windows-x64.exe \
             --verify-tag \
             --title "AutoCut Studio $RELEASE_TAG" \
-            --notes-from-tag
+            --notes "Portable, unsigned EXE for 64-bit Windows 10 and 11. Includes FFmpeg and FFprobe."

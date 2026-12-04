@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AutoCut Studio — Automatic Video Editor</title>
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+<div id="app">
+
+  <!-- ============================================================ HEADER -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">✂</span>
+      <div>
+        <h1>AutoCut Studio</h1>
+        <p>Automatic video editing</p>
+      </div>
+    </div>
+    <div class="topbar-status">
+      <span id="ffmpegBadge" class="badge">Checking…</span>
+      <span id="netBadge" class="badge badge-offline">Offline mode</span>
+    </div>
+  </header>
+
+  <main class="layout">
+
+    <!-- ======================================================= LEFT PANEL -->
+    <aside class="panel panel-left">
+      <section class="block">
+        <h2 class="block-title">1 · Import footage <small>Drop video files</small></h2>
+        <div id="dropzone" class="dropzone">
+          <div class="dz-icon">⬆</div>
+          <p><strong>Drop videos here</strong></p>
+          <p class="muted">or</p>
+          <button id="browseBtn" class="btn btn-ghost">Browse files…</button>
+          <input type="file" id="fileInput" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv,.avi,.mts,.m2ts,.m2t,.ts,.mpg,.mpeg,.m2v,.wmv,.asf,.flv,.3gp,.3g2,.ogv,.vob,.mxf" multiple hidden />
+        </div>
+        <div id="fileList" class="file-list"></div>
+      </section>
+
+      <section class="block">
+        <h2 class="block-title">2 · Choose a style</h2>
+        <div id="presetGrid" class="preset-grid"></div>
+      </section>
+
+      <section class="block">
+        <h2 class="block-title">3 · Output settings</h2>
+        <div class="field">
+          <label for="aspectSel">Aspect ratio</label>
+          <select id="aspectSel">
+            <option value="9:16">Portrait 9:16 (1080×1920)</option>
+            <option value="16:9">Landscape 16:9 (1920×1080)</option>
+            <option value="1:1">Square 1:1 (1080×1080)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="resSel">Resolution</label>
+          <select id="resSel">
+            <option value="1080">1080p (Full HD)</option>
+            <option value="720">720p (Fast)</option>
+            <option value="480">480p (Preview)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="orderSel">Clip order</label>
+          <select id="orderSel">
+            <option value="chronological">Source order</option>
+            <option value="score">Highlight score</option>
+            <option value="shortest">Shortest first</option>
+            <option value="longest">Longest first</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="maxClips">Maximum clips <span id="maxClipsVal" class="muted">12</span></label>
+          <input type="range" id="maxClips" min="3" max="30" step="1" value="12" />
+        </div>
+      </section>
+      <details class="block">
+        <summary>Hardware acceleration</summary>
+        <div class="field">
+          <label for="encodingSel">GPU mode</label>
+          <select id="encodingSel">
+            <option value="Auto">Auto (GPU preferred)</option>
+            <option value="RequireGpu">Require GPU</option>
+            <option value="Cpu">CPU only</option>
+          </select>
+        </div>
+        <pre id="gpuDetails" class="muted small" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:14rem;overflow:auto" hidden></pre>
+      </details>
+    </aside>
+
+    <!-- ====================================================== CENTER PANEL -->
+    <section class="panel panel-center">
+
+      <div class="stage-wrap">
+        <div class="stage-header">
+          <h2>Preview</h2>
+          <div class="stage-tools">
+            <label class="chk"><input type="checkbox" id="privacyMode" /> Privacy redaction</label>
+            <button id="btnDraft" class="btn btn-ghost btn-sm">Render preview</button>
+          </div>
+        </div>
+        <div id="stage" class="stage">
+          <video id="preview" class="preview" playsinline preload="metadata"></video>
+          <canvas id="overlay" class="overlay"></canvas>
+          <div id="stageEmpty" class="stage-empty">
+            <p>Import footage and click Auto Edit</p>
+            <p class="muted">Choose a style, edit, preview, and export.</p>
+          </div>
+        </div>
+        <p id="privacyHint" class="privacy-hint hidden">
+          Draw a rectangle over sensitive content, then choose Blur, Pixelate, or Solid Box.
+        </p>
+      </div>
+
+      <div class="timeline-wrap">
+        <div class="timeline-header">
+          <h2>Timeline <small id="timelineMeta" class="muted"></small></h2>
+          <div class="timeline-actions">
+            <button id="btnAutoEdit" class="btn btn-primary">⚡ Auto Edit</button>
+            <button id="btnExport" class="btn btn-accent">⬇ Export MP4</button>
+          </div>
+        </div>
+        <div id="timeline" class="timeline"></div>
+      </div>
+
+      <div id="clipEditor" class="clip-editor hidden">
+        <div class="ce-head">
+          <h3 id="ceTitle">Clip</h3>
+          <button id="ceClose" class="btn btn-ghost btn-sm">✕</button>
+        </div>
+        <div class="ce-body">
+          <div class="ce-field">
+            <label>In point <span id="ceInVal" class="mono"></span></label>
+            <input type="range" id="ceIn" min="0" max="100" step="1" value="0" />
+          </div>
+          <div class="ce-field">
+            <label>Out point <span id="ceOutVal" class="mono"></span></label>
+            <input type="range" id="ceOut" min="0" max="100" step="1" value="100" />
+          </div>
+          <div class="ce-field">
+            <label>Incoming transition</label>
+            <select id="ceTransition">
+              <option value="cut">Hard cut</option>
+              <option value="fade">Crossfade</option>
+              <option value="fadeblack">Fade through black</option>
+              <option value="wipeleft">Wipe left</option>
+              <option value="wiperight">Wipe right</option>
+              <option value="slideup">Slide up</option>
+              <option value="slidedown">Slide down</option>
+              <option value="zoomin">Zoom in</option>
+              <option value="circleopen">Circle open</option>
+              <option value="dissolve">Dissolve</option>
+            </select>
+          </div>
+          <div class="ce-field">
+            <label>Transition duration <span id="ceTdVal" class="mono">0.00s</span></label>
+            <input type="range" id="ceTd" min="0" max="1.5" step="0.05" value="0.3" />
+          </div>
+          <div class="ce-actions">
+            <button id="ceRemove" class="btn btn-danger btn-sm">Remove clip</button>
+            <button id="cePrev" class="btn btn-ghost btn-sm">← Move earlier</button>
+            <button id="ceNext" class="btn btn-ghost btn-sm">Move later →</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="privacyPanel" class="privacy-panel hidden">
+        <h3>Redaction regions</h3>
+        <div id="privacyList" class="privacy-list"></div>
+        <button id="privacyClear" class="btn btn-danger btn-sm">Clear redactions</button>
+      </div>
+    </section>
+
+    <!-- ======================================================= RIGHT PANEL -->
+    <aside class="panel panel-right">
+      <section class="block">
+        <h2 class="block-title">Exports</h2>
+        <div id="exportStatus" class="export-status">
+          <div class="progress-track"><div id="exportBar" class="progress-bar"></div></div>
+          <p id="exportText" class="muted">No exports yet</p>
+        </div>
+        <div id="exportList" class="export-list"></div>
+      </section>
+
+      <section class="block">
+        <h2 class="block-title">About this style</h2>
+        <p class="muted small" id="presetDesc">Choose a style to get started.</p>
+        <ul class="tips">
+          <li>Scene detection compares frames.</li>
+          <li>Silence detection uses a volume threshold.</li>
+          <li>All editing runs on this computer.</li>
+        </ul>
+      </section>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

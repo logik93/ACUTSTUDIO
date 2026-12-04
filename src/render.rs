@@ -1,6 +1,6 @@
 use crate::{
     media::{self, Encoded, Tools},
-    project::{Encoding, Project, TRANSITIONS},
+    project::{Project, TRANSITIONS},
 };
 use std::{ffi::OsString, fs, path::Path};
 
@@ -13,7 +13,7 @@ pub fn render(
     draft: bool,
     update: impl Fn(f32, &str),
 ) -> Result<Encoded, String> {
-    let (mut args, graph, duration) = plan(project, draft)?;
+    let (_, graph, duration) = plan(project, draft, &[])?;
     let parent = target.parent().ok_or("Choose an output directory")?;
     let task = parent.join(format!(".autocut-{}-{}", std::process::id(), timestamp()));
     fs::create_dir(&task).map_err(|e| e.to_string())?;
@@ -21,20 +21,25 @@ pub fn render(
         let filter = task.join("graph.txt");
         fs::write(&filter, graph).map_err(|e| e.to_string())?;
         let intermediate = task.join("render.mp4");
-        args.extend([
-            OsString::from("-filter_complex_script"),
-            filter.into_os_string(),
-        ]);
-        args.extend(["-map", "[video]", "-map", "[audio]", "-r", "30"].map(OsString::from));
-        let encoding = if draft {
-            Encoding::Cpu
+        let mut inputs = Vec::new();
+        let decode_mode = if project.encoding == crate::project::Encoding::RequireGpu {
+            crate::project::Encoding::Auto
         } else {
             project.encoding
         };
+        for decoder in media::decoders(decode_mode) {
+            let (mut args, _, _) = plan(project, draft, decoder.args)?;
+            args.extend([
+                OsString::from("-filter_complex_script"),
+                filter.as_os_str().to_owned(),
+            ]);
+            args.extend(["-map", "[video]", "-map", "[audio]", "-r", "30"].map(OsString::from));
+            inputs.push((decoder, args));
+        }
         let result = media::encode(
             tools,
-            encoding,
-            &args,
+            project.encoding,
+            &inputs,
             &intermediate,
             duration,
             draft,
@@ -54,7 +59,11 @@ pub fn timestamp() -> u128 {
         .as_nanos()
 }
 
-fn plan(project: &Project, draft: bool) -> Result<(Vec<OsString>, String, f64), String> {
+fn plan(
+    project: &Project,
+    draft: bool,
+    decode: &[&str],
+) -> Result<(Vec<OsString>, String, f64), String> {
     let style = project.style();
     let short = if draft {
         368
@@ -76,6 +85,7 @@ fn plan(project: &Project, draft: bool) -> Result<(Vec<OsString>, String, f64), 
         OsString::from("-filter_complex_threads"),
         OsString::from("2"),
     ];
+    let mut source_indices = std::collections::HashMap::new();
     let mut chains = Vec::new();
     let mut durations = Vec::new();
     for (i, clip) in project.clips.iter().enumerate() {
@@ -103,7 +113,12 @@ fn plan(project: &Project, draft: bool) -> Result<(Vec<OsString>, String, f64), 
         let duration = frames / FPS;
         durations.push(duration);
 
-        args.extend([OsString::from("-i"), source.path.as_os_str().to_owned()]);
+        let next_index = source_indices.len();
+        let input = *source_indices.entry(&source.id).or_insert_with(|| {
+            args.extend(decode.iter().map(OsString::from));
+            args.extend([OsString::from("-i"), source.path.as_os_str().to_owned()]);
+            next_index
+        });
         let deinterlace = if matches!(
             source.meta.field_order.as_deref(),
             Some("tt" | "bb" | "tb" | "bt")
@@ -123,7 +138,7 @@ fn plan(project: &Project, draft: bool) -> Result<(Vec<OsString>, String, f64), 
             )
         };
         let mut video = format!(
-            "[{i}:v:0]{deinterlace}trim=start={start:.6}:duration={length:.6},setpts=(PTS-STARTPTS)/{speed:.6},fps=30,tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames:.0},{framing}"
+            "[{input}:v:0]{deinterlace}trim=start={start:.6}:duration={length:.6},setpts=(PTS-STARTPTS)/{speed:.6},fps=30,tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames:.0},{framing}"
         );
         if style.zoom.push > 0.0 || style.zoom.punch > 0.0 {
             let push = style.zoom.push;
@@ -146,7 +161,7 @@ fn plan(project: &Project, draft: bool) -> Result<(Vec<OsString>, String, f64), 
 
         let input = if source.meta.has_audio {
             format!(
-                "[{i}:a:0]atrim=start={start:.6}:duration={length:.6},asetpts=PTS-STARTPTS,atempo={speed:.6}"
+                "[{input}:a:0]atrim=start={start:.6}:duration={length:.6},asetpts=PTS-STARTPTS,atempo={speed:.6}"
             )
         } else {
             "anullsrc=r=48000:cl=stereo".into()

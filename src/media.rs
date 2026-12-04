@@ -9,6 +9,7 @@ use std::{
 
 #[derive(Clone)]
 pub struct Tools {
+    pub version: String,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
 }
@@ -42,10 +43,18 @@ impl Tools {
                 name("AUTOCUT_FFPROBE", "ffprobe"),
             )
         };
-        let tools = Self { ffmpeg, ffprobe };
-        output(command(&tools.ffmpeg).arg("-version"))?;
-        output(command(&tools.ffprobe).arg("-version"))?;
-        Ok(tools)
+        let details = output(command(&ffmpeg).arg("-version"))?;
+        output(command(&ffprobe).arg("-version"))?;
+        let version = String::from_utf8_lossy(&details.stdout)
+            .split_whitespace()
+            .nth(2)
+            .unwrap_or("ready")
+            .to_owned();
+        Ok(Self {
+            ffmpeg,
+            ffprobe,
+            version,
+        })
     }
 
     pub fn probe(&self, path: &Path) -> Result<Metadata, String> {
@@ -87,21 +96,38 @@ impl Tools {
         path: &Path,
         meta: &Metadata,
         preset: &Preset,
+        mode: Encoding,
     ) -> Result<Analysis, String> {
-        let video = output(
-            command(&self.ffmpeg)
-                .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
-                .arg(path)
-                .args([
-                    "-an",
-                    "-vf",
-                    "select='gt(scene,0.35)',metadata=print:file=-",
-                    "-f",
-                    "null",
-                    "-",
-                ]),
-        )?;
-        let mut analysis = Analysis::default();
+        let mut analysis = Analysis {
+            preset: preset.id.clone(),
+            encoding: Some(mode),
+            ..Analysis::default()
+        };
+        let mut video = None;
+        for decoder in decoders(mode) {
+            let mut process = command(&self.ffmpeg);
+            process.args(["-hide_banner", "-nostdin", "-v", "error", "-xerror"]);
+            process.args(decoder.args);
+            process.args(["-i"]).arg(path).args([
+                "-an",
+                "-vf",
+                "select='gt(scene,0.35)',metadata=print:file=-",
+                "-f",
+                "null",
+                "-",
+            ]);
+            match output(&mut process) {
+                Ok(result) => {
+                    analysis.decoder = decoder.label.into();
+                    video = Some(result);
+                    break;
+                }
+                Err(error) => analysis
+                    .decoder_details
+                    .push(format!("{}: {error}", decoder.label)),
+            }
+        }
+        let video = video.ok_or_else(|| analysis.decoder_details.join("\n\n"))?;
         let mut time = 0.0;
         for line in String::from_utf8_lossy(&video.stdout).lines() {
             if let Some(value) = number_after(line, "pts_time:") {
@@ -214,6 +240,38 @@ fn error_text(log: &[u8], default: String) -> String {
 }
 
 #[derive(Clone, Copy)]
+pub struct Decoder {
+    pub label: &'static str,
+    pub args: &'static [&'static str],
+}
+const CUDA: Decoder = Decoder {
+    label: "NVIDIA NVDEC",
+    args: &["-hwaccel", "cuda"],
+};
+const DXVA: Decoder = Decoder {
+    label: "Direct3D 11",
+    args: &["-hwaccel", "d3d11va"],
+};
+const SOFTWARE: Decoder = Decoder {
+    label: "CPU",
+    args: &[],
+};
+
+pub fn decoders(mode: Encoding) -> Vec<Decoder> {
+    let mut list = Vec::new();
+    if mode != Encoding::Cpu {
+        list.push(CUDA);
+        if cfg!(windows) {
+            list.push(DXVA);
+        }
+    }
+    if mode != Encoding::RequireGpu {
+        list.push(SOFTWARE);
+    }
+    list
+}
+
+#[derive(Clone, Copy)]
 pub struct Encoder {
     pub codec: &'static str,
     pub label: &'static str,
@@ -268,6 +326,7 @@ impl Encoder {
 }
 
 pub struct Encoded {
+    pub decoder: &'static str,
     pub encoder: &'static str,
     pub diagnostics: Vec<String>,
 }
@@ -275,7 +334,7 @@ pub struct Encoded {
 pub fn encode(
     tools: &Tools,
     mode: Encoding,
-    args: &[OsString],
+    inputs: &[(Decoder, Vec<OsString>)],
     target: &Path,
     duration: f64,
     draft: bool,
@@ -302,19 +361,29 @@ pub fn encode(
             ));
             continue;
         }
-        update(0.0, encoder.label);
-        // Try the real render. A synthetic probe can disagree with the actual
-        // encoder inputs and cannot distinguish every device or driver error.
-        match encode_once(tools, args, target, encoder, duration, draft, update) {
-            Ok(()) => {
-                return Ok(Encoded {
-                    encoder: encoder.label,
-                    diagnostics,
-                });
-            }
-            Err(error) => {
-                diagnostics.push(format!("{}: {error}", encoder.label));
-                let _ = std::fs::remove_file(target);
+        for (decoder, args) in inputs {
+            let label = format!("{} · {} decode", encoder.label, decoder.label);
+            update(0.0, &label);
+            match encode_once(
+                tools,
+                args,
+                target,
+                encoder,
+                duration,
+                draft,
+                &|ratio, _| update(ratio, &label),
+            ) {
+                Ok(()) => {
+                    return Ok(Encoded {
+                        encoder: encoder.label,
+                        decoder: decoder.label,
+                        diagnostics,
+                    });
+                }
+                Err(error) => {
+                    diagnostics.push(format!("{label}: {error}"));
+                    let _ = std::fs::remove_file(target);
+                }
             }
         }
     }
@@ -339,6 +408,7 @@ fn encode_once(
             "-progress",
             "pipe:1",
             "-nostats",
+            "-xerror",
             "-y",
         ])
         .args(args)
@@ -406,4 +476,20 @@ fn extract_tools(data: &Path) -> Result<(PathBuf, PathBuf), String> {
         fs::rename(&temp, dir.join(name)).map_err(|err| err.to_string())?;
     }
     Ok((bin, probe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decoder_modes_control_whether_software_fallback_is_allowed() {
+        assert!(
+            !decoders(Encoding::RequireGpu)
+                .iter()
+                .any(|d| d.args.is_empty())
+        );
+        assert!(decoders(Encoding::Auto).last().unwrap().args.is_empty());
+        assert_eq!(decoders(Encoding::Cpu).len(), 1);
+        assert!(decoders(Encoding::Cpu)[0].args.is_empty());
+    }
 }

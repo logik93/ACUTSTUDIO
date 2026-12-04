@@ -31,6 +31,7 @@ pub struct Metadata {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Source {
+    pub analysis_error: String,
     pub id: String,
     pub name: String,
     pub path: PathBuf,
@@ -41,6 +42,10 @@ pub struct Source {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Analysis {
+    pub preset: String,
+    pub encoding: Option<Encoding>,
+    pub decoder: String,
+    pub decoder_details: Vec<String>,
     pub scenes: Vec<Scene>,
     pub silences: Vec<Silence>,
     pub loudness: Option<f64>,
@@ -77,6 +82,7 @@ pub struct Transition {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Region {
+    pub id: String,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -88,6 +94,11 @@ pub struct Region {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Export {
+    pub size: u64,
+    pub duration: f64,
+    pub preset: String,
+    pub aspect: String,
+    pub draft: bool,
     pub file_name: String,
     pub encoder: String,
 }
@@ -98,16 +109,6 @@ pub enum Encoding {
     Auto,
     RequireGpu,
     Cpu,
-}
-
-impl Encoding {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto (GPU preferred)",
-            Self::RequireGpu => "Require GPU",
-            Self::Cpu => "CPU only",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

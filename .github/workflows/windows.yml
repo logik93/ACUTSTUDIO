@@ -26,6 +26,12 @@ jobs:
           $exe = Get-Item dist/AutoCut-Studio-Windows-x64.exe
           $app = Start-Process -FilePath $exe.FullName -ArgumentList '--smoke-test' -Wait -PassThru
           if ($app.ExitCode -ne 0) { throw "Portable smoke test exited with code $($app.ExitCode)." }
+          $window = Start-Process -FilePath $exe.FullName -ArgumentList '--smoke-ui' -PassThru
+          if (-not $window.WaitForExit(60000)) {
+            Stop-Process -Id $window.Id -Force
+            throw "The WebView2 interface did not become ready."
+          }
+          if ($window.ExitCode -ne 0) { throw "WebView2 smoke test exited with code $($window.ExitCode)." }
       - uses: actions/upload-artifact@v4
         with:
           name: AutoCut-Studio-Windows-x64
@@ -53,4 +59,4 @@ jobs:
           gh release create "$RELEASE_TAG" release/AutoCut-Studio-Windows-x64.exe \
             --verify-tag \
             --title "AutoCut Studio $RELEASE_TAG" \
-            --notes "Native Rust video editor with NVIDIA NVENC, AMD AMF, Intel Quick Sync, and automatic CPU fallback. Portable unsigned executable for 64-bit Windows 10 and 11."
+            --notes "Restored the original AutoCut Studio interface. Adds GPU video decoding for analysis, plus hardware encoding for previews and exports. Portable unsigned executable for 64-bit Windows 10 and 11."

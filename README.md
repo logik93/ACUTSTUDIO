@@ -1,33 +1,31 @@
-# AutoCut Studio for Windows
+# AutoCut Studio
 
-AutoCut Studio imports video clips, detects scenes and silence, and builds an editable timeline. It includes six editing styles, draft playback, blur and pixelation for sensitive footage, and H.264/AAC MP4 export. Processing runs locally.
+AutoCut Studio is a native Rust desktop editor for automatically assembling and editing video. It runs locally and uses FFmpeg and FFprobe for media processing. The portable Windows executable includes both tools.
 
-## Use the portable EXE
+## Windows
 
-Open `AutoCut-Studio-Windows-x64.exe` on 64-bit Windows 10 or 11. The executable contains the desktop runtime, FFmpeg and FFprobe. It temporarily extracts the runtime at launch and stores projects, working copies of imported footage, and rendered previews under `%APPDATA%\AutoCut Studio`. Use the export list to save an MP4 to a location you choose.
+Download `AutoCut-Studio-Windows-x64.exe` from the [latest release](https://github.com/logik93/ACUTSTUDIO/releases/latest). Open it on 64-bit Windows 10 or 11. The executable is unsigned. It extracts the media tools on first launch under `%APPDATA%\AutoCut Studio\tools`.
 
-The executable is unsigned. When downloading a build from GitHub Actions, extract the single EXE from the artifact archive before opening it.
+Import or drop videos, choose a style and output size, and click **Auto Edit**. Adjust trim points, clip order, and transitions in the timeline. **Render preview** provides a low-resolution preview with a frame selector for drawing blur, pixelation, or solid-box redactions. **Play video** opens the rendered preview in the default video player. **Export MP4** saves H.264/AAC video to the location you choose.
 
-## Import and export formats
+The app reads existing AutoCut Studio 1.x projects in `%APPDATA%\AutoCut Studio\state\project.json` and saves edits to `project-rust.json`. New imports reference the source files in place. Keep imported source files accessible while editing.
 
-Import MP4, MOV, M4V, WebM, MKV, AVI, AVCHD (MTS and M2TS), M2T, TS, MPG, MPEG, M2V, WMV, ASF, FLV, 3GP, 3G2, OGV, VOB, and MXF. The file must contain a playable video stream that the bundled FFmpeg can decode. Interlaced video is deinterlaced when FFprobe identifies its field order.
+Supported inputs include MP4, MOV, M4V, WebM, MKV, AVI, MTS, M2TS, M2T, TS, MPG, MPEG, M2V, WMV, ASF, FLV, 3GP, 3G2, OGV, VOB, and MXF. The file needs a usable video stream and timing information. Interlaced inputs with known field order are deinterlaced before rendering.
 
-Exports use H.264 video and AAC audio in MP4. AutoCut tests NVIDIA NVENC, Intel Quick Sync, and AMD AMF with the chosen output size and uses the first working GPU encoder. If the GPU is unavailable or encoding fails, export uses CPU encoding. The completed export shows which encoder was used. Effects, decoding, and draft previews still run on the CPU.
+## GPU encoding
+
+- **Auto (GPU preferred)** tries NVIDIA NVENC, AMD AMF, Intel Quick Sync, and the Windows Media Foundation hardware encoder. If none completes the export successfully, it retries with CPU encoding.
+- **Require GPU** tries the same hardware encoders and reports their failures when no GPU can complete the export.
+- **CPU only** uses libx264.
+
+The editor shows the encoder used, and **Encoder and media details** shows driver or encoder errors reported by FFmpeg. On NVIDIA, NVENC requires a model that includes an H.264 hardware encoder and a compatible driver. This includes the GTX 1660 and many GTX 10-series models. On AMD, support depends on the GPU's hardware video encoder and AMF driver. Effects, decoding, and draft previews still use the CPU.
 
 ## Build and test
 
-On 64-bit Windows, install Node.js 24 and run these commands from the repository root:
+On Windows with the MSVC Rust toolchain, run `cargo test --locked` and then `./scripts/build-windows.ps1` in PowerShell. The build downloads and verifies the FFmpeg archive before embedding it. The standalone deliverable is `dist/AutoCut-Studio-Windows-x64.exe`.
 
-```powershell
-npm ci --ignore-scripts
-npm run build:win
-npm run test:all
-```
-
-The packaged deliverable is `dist/AutoCut-Studio-Windows-x64.exe`. The Windows GitHub Actions workflow builds it, checks the editing API against real video, launches the portable EXE for a desktop smoke test, and uploads just the EXE as a build artifact.
-
-To develop the editing engine on Linux, put FFmpeg and FFprobe on your PATH, then run `npm ci --ignore-scripts`, `npm run test:all`, and `npm start`. The development server listens on loopback port 3210.
+On Linux, install FFmpeg and FFprobe and put them on PATH. Use `cargo test --locked` for unit tests, `cargo run --locked` for the desktop app, or `cargo run --locked -- --smoke-test` to test MTS analysis, timeline assembly, redaction, and GPU selection or CPU fallback without opening a desktop window.
 
 ## Credits and licenses
 
-Based on [AutoCut Studio](https://github.com/tina1yan/autocut-studio/tree/a6d5c901a71004682bbe71c2933e58439e77329f), licensed under the MIT license. The separate FFmpeg and FFprobe executables come from [Gyan's FFmpeg 7.1.1 release](https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1). The Windows package includes that distribution's GPLv3 license, configuration, and [FFmpeg source reference](https://github.com/FFmpeg/FFmpeg/commit/db69d06eee), as well as Electron's license and Chromium notices.
+Based on [AutoCut Studio](https://github.com/tina1yan/autocut-studio/tree/a6d5c901a71004682bbe71c2933e58439e77329f), licensed under the MIT license. The separate FFmpeg and FFprobe executables come from [Gyan's FFmpeg 7.1.1 release](https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1). The app extracts that distribution's GPLv3 license, configuration, and [FFmpeg source reference](https://github.com/FFmpeg/FFmpeg/commit/db69d06eee) alongside the binaries.

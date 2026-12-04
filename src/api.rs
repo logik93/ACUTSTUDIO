@@ -252,8 +252,8 @@ fn export_list(project: &Project) -> Value {
 
 async fn health(State(app): State<App>) -> Json<Value> {
     let project = app.0.project.lock().expect("project lock");
-    let presets = project::presets().iter().zip(["🔥","🎞","⚡","✈","😂","✨"]).map(|(p,emoji)|
-        json!({"id":p.id,"name":p.name,"nameEn":p.name,"description":p.description,"emoji":emoji})).collect::<Vec<_>>();
+    let presets = project::presets().iter().map(|p|
+        json!({"id":p.id,"name":p.name,"nameEn":p.name,"description":p.description,"emoji":p.emoji})).collect::<Vec<_>>();
     Json(
         json!({"ok":true,"ffmpeg":true,"ffprobe":true,"ffmpegVersion":app.0.tools.version,"project":project_json(&project),"presets":presets}),
     )

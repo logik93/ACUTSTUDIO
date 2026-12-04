@@ -32,7 +32,8 @@
     "audio": {
       "gain": 1.05,
       "normalize": true
-    }
+    },
+    "emoji": "🔥"
   },
   {
     "id": "cinematic",
@@ -67,7 +68,8 @@
     "audio": {
       "gain": 1,
       "normalize": true
-    }
+    },
+    "emoji": "🎬"
   },
   {
     "id": "montage",
@@ -102,7 +104,8 @@
     "audio": {
       "gain": 1,
       "normalize": true
-    }
+    },
+    "emoji": "⚡"
   },
   {
     "id": "travel",
@@ -137,7 +140,8 @@
     "audio": {
       "gain": 1,
       "normalize": true
-    }
+    },
+    "emoji": "🧭"
   },
   {
     "id": "meme",
@@ -172,7 +176,8 @@
     "audio": {
       "gain": 1.08,
       "normalize": true
-    }
+    },
+    "emoji": "😂"
   },
   {
     "id": "minimal",
@@ -207,6 +212,7 @@
     "audio": {
       "gain": 1,
       "normalize": true
-    }
+    },
+    "emoji": "⚪"
   }
 ]

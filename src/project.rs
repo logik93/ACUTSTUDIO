@@ -147,6 +147,7 @@ impl Default for Project {
 #[serde(rename_all = "camelCase")]
 pub struct Preset {
     pub id: String,
+    pub emoji: String,
     pub name: String,
     pub description: String,
     pub min_clip: f64,

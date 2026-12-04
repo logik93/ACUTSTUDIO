@@ -244,7 +244,25 @@ fn open_window(url: &str, data: &Path, smoke: bool) -> Result<(), String> {
                         document.querySelectorAll('#presetGrid .preset-card').length === 6 &&
                         document.querySelector('#encodingSel') &&
                         document.styleSheets.length > 0) {
-                        window.ipc.postMessage('ready');
+                        const timeline = document.querySelector('#timeline');
+                        const variants = document.querySelector('#variantBar');
+                        const editor = document.querySelector('#clipEditor');
+                        editor.classList.remove('hidden');
+                        variants.hidden = false;
+                        variants.textContent = '30s · 60s · 120s';
+                        timeline.replaceChildren(...Array.from({ length: 12 }, (_, i) => {
+                            const clip = document.createElement('div');
+                            clip.className = 'clip';
+                            clip.textContent = 'Clip ' + (i + 1);
+                            return clip;
+                        }));
+                        const section = timeline.parentElement.getBoundingClientRect();
+                        const rail = timeline.getBoundingClientRect();
+                        const editorBox = editor.getBoundingClientRect();
+                        const fits = rail.height >= 119 && rail.bottom <= section.bottom + 1 &&
+                            editorBox.top >= section.bottom &&
+                            document.documentElement.scrollWidth <= window.innerWidth;
+                        window.ipc.postMessage(fits ? 'ready' : 'failed');
                         return;
                     }
                     await new Promise(resolve => setTimeout(resolve, 200));

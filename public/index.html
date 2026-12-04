@@ -19,6 +19,9 @@
       </div>
     </div>
     <div class="topbar-status">
+      <a class="btn btn-ghost btn-sm" href="/api/project-file" download="AutoCut-Project.autocut" id="saveProject">Save project</a>
+      <button class="btn btn-ghost btn-sm" id="openProject">Open project…</button>
+      <input type="file" id="projectInput" accept=".autocut,.json" hidden />
       <span id="ffmpegBadge" class="badge">Checking…</span>
       <span id="netBadge" class="badge badge-offline">Offline mode</span>
     </div>
@@ -110,6 +113,19 @@
             <p class="muted">Choose a style, edit, preview, and export.</p>
           </div>
         </div>
+        <div id="transport" class="transport" aria-label="Playback controls">
+          <button type="button" class="btn btn-ghost btn-sm" id="transportStart" aria-label="Go to start" title="Go to start">⏮</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="transportBack" aria-label="Previous frame" title="Previous frame">‹</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="transportPlay" aria-label="Play" title="Play or pause (Space)">▶</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="transportNext" aria-label="Next frame" title="Next frame">›</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="transportEnd" aria-label="Go to end" title="Go to end">⏭</button>
+          <input type="range" id="transportSeek" min="0" max="0" step="0.001" value="0" aria-label="Playback position" />
+          <span id="transportTime" class="mono muted">0:00 / 0:00</span>
+          <select id="transportRate" aria-label="Playback speed">
+            <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+          </select>
+          <button type="button" class="btn btn-ghost btn-sm" id="transportMute" aria-label="Mute">Mute</button>
+        </div>
         <p id="privacyHint" class="privacy-hint hidden">
           Draw a rectangle over sensitive content, then choose Blur, Pixelate, or Solid Box.
         </p>
@@ -120,9 +136,11 @@
           <h2>Timeline <small id="timelineMeta" class="muted"></small></h2>
           <div class="timeline-actions">
             <button id="btnAutoEdit" class="btn btn-primary">⚡ Auto Edit</button>
+            <button id="btnVariants" class="btn btn-ghost">Generate variants</button>
             <button id="btnExport" class="btn btn-accent">⬇ Export MP4</button>
           </div>
         </div>
+        <div id="variantBar" class="variant-bar" aria-label="Timeline variants" hidden></div>
         <div id="timeline" class="timeline"></div>
       </div>
 
@@ -159,13 +177,42 @@
             <label>Transition duration <span id="ceTdVal" class="mono">0.00s</span></label>
             <input type="range" id="ceTd" min="0" max="1.5" step="0.05" value="0.3" />
           </div>
+          <div class="ce-field">
+            <label class="chk"><input type="checkbox" id="ceCrop" /> Custom portrait framing</label>
+            <button type="button" id="trackPortrait" class="btn btn-ghost btn-sm">Track face</button>
+            <label for="ceCropStart">Horizontal frame at start</label>
+            <input type="range" id="ceCropStart" min="0" max="1" step="0.01" value="0.5" />
+            <label for="ceCropEnd">Horizontal frame at end</label>
+            <input type="range" id="ceCropEnd" min="0" max="1" step="0.01" value="0.5" />
+          </div>
+          <div class="ce-field">
+            <label for="cameraSelect">Multicam angle</label>
+            <select id="cameraSelect"></select>
+            <label class="chk"><input type="checkbox" id="cameraAtPlayhead" /> Switch from playhead</label>
+            <button id="switchCamera" class="btn btn-ghost btn-sm">Sync audio and switch angle</button>
+          </div>
           <div class="ce-actions">
+            <button id="ceLock" class="btn btn-ghost btn-sm" aria-pressed="false">Lock clip</button>
             <button id="ceRemove" class="btn btn-danger btn-sm">Remove clip</button>
             <button id="cePrev" class="btn btn-ghost btn-sm">← Move earlier</button>
             <button id="ceNext" class="btn btn-ghost btn-sm">Move later →</button>
           </div>
         </div>
       </div>
+
+      <details class="block transcript-panel">
+        <summary>Transcript</summary>
+        <div class="transcript-tools">
+          <select id="transcriptSource" aria-label="Transcript source"></select>
+          <button id="transcriptImport" class="btn btn-ghost btn-sm">Import SRT</button>
+          <button id="transcriptGenerate" class="btn btn-ghost btn-sm">Transcribe locally</button>
+          <input type="file" id="transcriptInput" accept=".srt" hidden />
+          <input type="search" id="transcriptSearch" placeholder="Find words…" aria-label="Search transcript" />
+        </div>
+        <div id="transcriptList"></div>
+      </details>
+
+      <div id="batchCompact" hidden></div>
 
       <div id="privacyPanel" class="privacy-panel hidden">
         <h3>Redaction regions</h3>
@@ -178,6 +225,28 @@
     <aside class="panel panel-right">
       <section class="block">
         <h2 class="block-title">Exports</h2>
+        <div id="batchDesktop">
+        <details id="batchOptions" class="batch-options">
+          <summary>Batch export</summary>
+          <fieldset class="batch-format" data-aspect="16:9">
+            <legend><label class="chk"><input type="checkbox" name="batchAspect" value="16:9" checked /> Landscape</label></legend>
+            <label class="chk"><input type="checkbox" name="batchSubtitles" /> Embed subtitles</label>
+            <label class="chk"><input type="checkbox" name="batchCenter" /> Force centered crop</label>
+          </fieldset>
+          <fieldset class="batch-format" data-aspect="9:16">
+            <legend><label class="chk"><input type="checkbox" name="batchAspect" value="9:16" checked /> Portrait</label></legend>
+            <label class="chk"><input type="checkbox" name="batchSubtitles" /> Embed subtitles</label>
+            <label class="chk"><input type="checkbox" name="batchCenter" /> Force centered crop</label>
+          </fieldset>
+          <fieldset class="batch-format" data-aspect="1:1">
+            <legend><label class="chk"><input type="checkbox" name="batchAspect" value="1:1" checked /> Square</label></legend>
+            <label class="chk"><input type="checkbox" name="batchSubtitles" /> Embed subtitles</label>
+            <label class="chk"><input type="checkbox" name="batchCenter" /> Force centered crop</label>
+          </fieldset>
+          <button id="batchExport" class="btn btn-ghost btn-sm">Export selected formats</button>
+          <div id="batchStatus" class="muted small" aria-live="polite"></div>
+        </details>
+        </div>
         <div id="exportStatus" class="export-status">
           <div class="progress-track"><div id="exportBar" class="progress-bar"></div></div>
           <p id="exportText" class="muted">No exports yet</p>

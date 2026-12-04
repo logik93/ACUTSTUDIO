@@ -59,4 +59,4 @@ jobs:
           gh release create "$RELEASE_TAG" release/AutoCut-Studio-Windows-x64.exe \
             --verify-tag \
             --title "AutoCut Studio $RELEASE_TAG" \
-            --notes "Restored the original AutoCut Studio interface. Adds GPU video decoding for analysis, plus hardware encoding for previews and exports. Portable unsigned executable for 64-bit Windows 10 and 11."
+            --notes "Adds project files, playback controls, locked clips and timeline variants, portrait face tracking, transcript edits, multicam audio sync, and batch exports. Portable unsigned executable for 64-bit Windows 10 and 11."

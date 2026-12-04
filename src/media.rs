@@ -420,8 +420,9 @@ fn encode_once(
             "192k",
             "-movflags",
             "+faststart",
-            "-shortest",
+            "-t",
         ])
+        .arg(format!("{duration:.6}"))
         .arg(target)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

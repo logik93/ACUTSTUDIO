@@ -1,6 +1,6 @@
 [package]
 name = "autocut-studio"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.91"
@@ -19,6 +19,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["fs"] }
 uuid = { version = "1", features = ["v4"] }
+rustface = { version = "0.1.7", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 tao = "0.34"

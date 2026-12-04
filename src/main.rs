@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod api;
+mod editing;
 mod media;
 mod project;
 mod render;
@@ -109,7 +110,31 @@ fn smoke_test(data: &Path) -> Result<(), String> {
         let draft = render::render(&tools, &project, &preview, true, |_, _| {})?;
         let _ = tools.thumbnail(&preview, 0.0)?;
         eprintln!("Preview: {} / {}", draft.encoder, draft.decoder);
+        project.files[0].transcript = editing::parse_srt(
+            "1\n00:00:00,200 --> 00:00:01,100\nSmoke test caption.",
+            project.files[0].meta.duration,
+        )?;
+        project.export_subtitles = true;
         let result = render::render(&tools, &project, &output, false, |_, _| {})?;
+        let subtitle = media::command(&tools.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "s:0",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&output)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !subtitle.status.success()
+            || !String::from_utf8_lossy(&subtitle.stdout).contains("mov_text")
+        {
+            return Err("The rendered MP4 has no embedded subtitle stream".into());
+        }
         let movie = tools.probe(&output)?;
         if !movie.has_audio || movie.width != 480 || movie.height != 854 {
             return Err("The rendered MP4 has unexpected dimensions or no audio track".into());
@@ -186,8 +211,13 @@ fn open_window(url: &str, data: &Path, smoke: bool) -> Result<(), String> {
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
+            let (label, extension) = match destination.extension().and_then(|ext| ext.to_str()) {
+                Some("autocut") => ("AutoCut project", "autocut"),
+                Some("srt") => ("SubRip subtitles", "srt"),
+                _ => ("MP4 video", "mp4"),
+            };
             let Some(chosen) = rfd::FileDialog::new()
-                .add_filter("MP4 video", &["mp4"])
+                .add_filter(label, &[extension])
                 .set_file_name(name.as_ref())
                 .save_file()
             else {

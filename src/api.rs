@@ -148,6 +148,28 @@ impl App {
             )
             .route("/api/health", get(health))
             .route("/api/project", post(settings))
+            .route(
+                "/api/project-file",
+                get(save_project_file)
+                    .post(open_project_file)
+                    .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            )
+            .route("/api/variants", post(select_variant))
+            .route("/api/portrait-track", post(portrait_track))
+            .route("/api/transcript", post(transcript))
+            .route("/api/transcribe", post(transcribe))
+            .route("/api/transcript-edit", post(transcript_edit))
+            .route("/api/quote-preview", post(quote_preview))
+            .route("/api/camera-switch", post(camera_switch))
+            .route(
+                "/seetaface-license",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/plain")],
+                        include_str!("../assets/SeetaFace-LICENSE.txt"),
+                    )
+                }),
+            )
             .route("/api/files", get(files))
             .route("/api/files/{id}", axum::routing::delete(remove_file))
             .route(
@@ -159,6 +181,7 @@ impl App {
             .route("/api/privacy", post(privacy))
             .route("/api/preview", post(preview))
             .route("/api/export", post(export))
+            .route("/api/batch-export", post(batch_export))
             .route("/api/preview/{id}", get(job))
             .route("/api/export/{id}", get(job))
             .route("/api/exports", get(exports))
@@ -211,12 +234,16 @@ async fn index(State(app): State<App>, Query(query): Query<HashMap<String, Strin
 
 fn project_json(project: &Project) -> Value {
     let mut value = serde_json::to_value(project).expect("serializable project");
-    for (json, clip) in value["clips"]
+    let starts = render::timeline_starts(&project.clips, project.style());
+    for (index, (json, clip)) in value["clips"]
         .as_array_mut()
         .expect("clip list")
         .iter_mut()
         .zip(&project.clips)
+        .enumerate()
     {
+        json["timelineStart"] = json!(starts[index]);
+        json["speed"] = json!(render::speed(clip, index, project.style()));
         json["duration"] = json!(clip.end - clip.start);
         json["fileName"] = json!(
             project
@@ -236,6 +263,10 @@ fn project_json(project: &Project) -> Value {
         // The native paths are internal. The UI only needs ids and metadata.
         json.as_object_mut().expect("file object").remove("path");
     }
+    value["variants"] = json!(project.variants.iter().map(|variant| {
+        let clips = if project.active_variant == Some(variant.target) { &project.clips } else { &variant.clips };
+        json!({"target":variant.target,"duration":render::duration(clips,project.style()),"clipCount":clips.len()})
+    }).collect::<Vec<_>>());
     value["exports"] = export_list(project);
     value
 }
@@ -302,6 +333,356 @@ fn apply_settings(project: &mut Project, update: &Value) {
     }
 }
 
+fn source_text<'a>(update: &'a Value, field: &str) -> Result<&'a str, (StatusCode, Json<Value>)> {
+    update[field]
+        .as_str()
+        .ok_or_else(|| error("Select a media source or a clip first."))
+}
+
+async fn portrait_track(State(app): State<App>, Json(update): Json<Value>) -> ApiResult {
+    let id = source_text(&update, "clipId")?.to_owned();
+    let (clip, source) = {
+        let project = app.0.project.lock().expect("project lock");
+        let clip = project
+            .clips
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| error("Clip missing."))?;
+        let source = project
+            .files
+            .iter()
+            .find(|f| f.id == clip.file_id)
+            .ok_or_else(|| error("Media missing."))?;
+        (clip.clone(), source.clone())
+    };
+    let tools = app.0.tools.clone();
+    let original = clip.clone();
+    let crop = tokio::task::spawn_blocking(move || {
+        crate::editing::face_crop(&tools, &source.path, &clip, &source.meta)
+    })
+    .await
+    .map_err(|e| error(e.to_string()))?
+    .map_err(error)?;
+    let mut project = app.0.project.lock().expect("project lock");
+    let clip = project
+        .clips
+        .iter_mut()
+        .find(|c| {
+            c.id == id
+                && c.file_id == original.file_id
+                && c.start == original.start
+                && c.end == original.end
+        })
+        .ok_or_else(|| error("The clip changed. Track it again."))?;
+    clip.crop = Some(crop);
+    project.store_active_variant();
+    app.save(&project).map_err(error)?;
+    Ok(Json(json!({"ok":true,"project":project_json(&project)})))
+}
+
+async fn transcript(State(app): State<App>, Json(update): Json<Value>) -> ApiResult {
+    let id = source_text(&update, "fileId")?;
+    let contents = source_text(&update, "srt")?;
+    let mut project = app.0.project.lock().expect("project lock");
+    let file = project
+        .files
+        .iter_mut()
+        .find(|f| f.id == id)
+        .ok_or_else(|| error("Media missing."))?;
+    file.transcript = crate::editing::parse_srt(contents, file.meta.duration).map_err(error)?;
+    app.save(&project).map_err(error)?;
+    Ok(Json(json!({"ok":true,"project":project_json(&project)})))
+}
+
+async fn transcribe(State(app): State<App>, Json(update): Json<Value>) -> ApiResult {
+    let id = source_text(&update, "fileId")?;
+    let file = app
+        .0
+        .project
+        .lock()
+        .expect("project lock")
+        .files
+        .iter()
+        .find(|f| f.id == id)
+        .cloned()
+        .ok_or_else(|| error("Media missing."))?;
+    let original_path = file.path.clone();
+    let tools = app.0.tools.clone();
+    let directory = app.0.data.join(format!(".speech-{}", Uuid::new_v4()));
+    let cues = tokio::task::spawn_blocking(move || {
+        crate::editing::transcribe(&tools, &file.path, &directory, file.meta.duration)
+    })
+    .await
+    .map_err(|e| error(e.to_string()))?
+    .map_err(error)?;
+    let mut project = app.0.project.lock().expect("project lock");
+    let file = project
+        .files
+        .iter_mut()
+        .find(|f| f.id == id && f.path == original_path)
+        .ok_or_else(|| error("The source changed during transcription."))?;
+    file.transcript = cues;
+    app.save(&project).map_err(error)?;
+    Ok(Json(json!({"ok":true,"project":project_json(&project)})))
+}
+
+fn transcript_cue(
+    project: &Project,
+    body: &Value,
+) -> Result<(String, crate::project::Cue), (StatusCode, Json<Value>)> {
+    let id = source_text(body, "fileId")?;
+    let index = body["index"]
+        .as_u64()
+        .and_then(|i| usize::try_from(i).ok())
+        .ok_or_else(|| error("Select a transcript cue."))?;
+    project
+        .files
+        .iter()
+        .find(|f| f.id == id)
+        .and_then(|f| f.transcript.get(index))
+        .map(|cue| (id.to_owned(), cue.clone()))
+        .ok_or_else(|| error("The transcript cue is missing."))
+}
+
+async fn transcript_edit(State(app): State<App>, Json(body): Json<Value>) -> ApiResult {
+    let mut project = app.0.project.lock().expect("project lock");
+    let (file_id, cue) = transcript_cue(&project, &body)?;
+    let keep = match body["action"].as_str() {
+        Some("keep") => true,
+        Some("cut") => false,
+        _ => return Err(error("Choose Keep or Cut.")),
+    };
+    if cue.end - cue.start < 0.05 {
+        return Err(error("The cue is shorter than one editable segment."));
+    }
+    let mut updated = Vec::new();
+    let mut extra_regions = Vec::new();
+    let mut matched = false;
+    for clip in &project.clips {
+        let start = clip.start.max(cue.start);
+        let end = clip.end.min(cue.end);
+        if clip.file_id != file_id || end - start < 0.05 {
+            updated.push(clip.clone());
+            continue;
+        }
+        matched = true;
+        if clip.locked {
+            if !keep {
+                return Err(error(
+                    "Unlock the overlapping clip before cutting this passage.",
+                ));
+            }
+            updated.push(clip.clone());
+            continue;
+        }
+        let fragments = [
+            (clip.start, start, false),
+            (start, end, keep),
+            (end, clip.end, false),
+        ];
+        let mut first = true;
+        for (index, (start, end, locked)) in fragments.into_iter().enumerate() {
+            if (index == 1 && !keep) || end - start < 0.05 {
+                continue;
+            }
+            let mut segment = clip.clone();
+            segment.start = start;
+            segment.end = end;
+            segment.locked = locked;
+            if !first {
+                segment.id = Uuid::new_v4().to_string();
+                segment.transition = None;
+                extra_regions.extend(
+                    project
+                        .privacy
+                        .iter()
+                        .filter(|r| r.clip_id.as_deref() == Some(&clip.id))
+                        .map(|r| crate::project::Region {
+                            id: Uuid::new_v4().to_string(),
+                            clip_id: Some(segment.id.clone()),
+                            ..r.clone()
+                        }),
+                );
+            }
+            first = false;
+            updated.push(segment);
+        }
+    }
+    if !matched && !keep {
+        return Err(error("This passage is not on the active timeline."));
+    }
+    if !matched {
+        updated.push(Clip {
+            id: Uuid::new_v4().to_string(),
+            file_id,
+            start: cue.start,
+            end: cue.end,
+            transition: None,
+            locked: true,
+            crop: None,
+            audio_reference: None,
+            speed_override: None,
+        });
+    }
+    if !validate_timeline(&project, &updated) || project.privacy.len() + extra_regions.len() > 50 {
+        return Err(error("This edit exceeds the timeline or redaction limits."));
+    }
+    project.clips = updated;
+    project.privacy.extend(extra_regions);
+    let ids = project
+        .clips
+        .iter()
+        .map(|c| c.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    project
+        .privacy
+        .retain(|r| r.clip_id.as_ref().is_none_or(|id| ids.contains(id)));
+    project.store_active_variant();
+    app.save(&project).map_err(error)?;
+    Ok(Json(json!({"ok":true,"project":project_json(&project)})))
+}
+
+async fn quote_preview(State(app): State<App>, Json(body): Json<Value>) -> ApiResult {
+    let mut project = app.0.project.lock().expect("project lock").clone();
+    let (file_id, cue) = transcript_cue(&project, &body)?;
+    project.clips = vec![Clip {
+        id: Uuid::new_v4().to_string(),
+        file_id,
+        start: cue.start,
+        end: cue.end.min(cue.start + 30.0),
+        transition: None,
+        locked: false,
+        crop: None,
+        audio_reference: None,
+        speed_override: None,
+    }];
+    project.privacy.clear();
+    enqueue_render(app, project, true, true)
+}
+
+async fn camera_switch(State(app): State<App>, Json(update): Json<Value>) -> ApiResult {
+    let id = source_text(&update, "clipId")?;
+    let camera_id = source_text(&update, "cameraId")?;
+    let (original, reference, camera) = {
+        let project = app.0.project.lock().expect("project lock");
+        let clip = project
+            .clips
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| error("Clip missing."))?;
+        let master_id = clip
+            .audio_reference
+            .as_ref()
+            .map_or(clip.file_id.as_str(), |audio| &audio.file_id);
+        let reference = project
+            .files
+            .iter()
+            .find(|f| f.id == master_id)
+            .ok_or_else(|| error("Master audio missing."))?;
+        let camera = project
+            .files
+            .iter()
+            .find(|f| f.id == camera_id)
+            .ok_or_else(|| error("Camera missing."))?;
+        if !reference.meta.has_audio || !camera.meta.has_audio {
+            return Err(error("Both cameras need a shared audio track."));
+        }
+        (clip.clone(), reference.clone(), camera.clone())
+    };
+    let tools = app.0.tools.clone();
+    let reference_path = reference.path.clone();
+    let camera_path = camera.path.clone();
+    let offset = if reference.id == camera.id {
+        0.0
+    } else {
+        tokio::task::spawn_blocking(move || {
+            crate::editing::camera_offset(&tools, &reference_path, &camera_path)
+        })
+        .await
+        .map_err(|e| error(e.to_string()))?
+        .map_err(error)?
+    };
+    let master_offset = original
+        .audio_reference
+        .as_ref()
+        .map_or(0.0, |audio| audio.offset);
+    let split = update["sourceTime"].as_f64();
+    let source_start = split.unwrap_or(original.start);
+    if split.is_some()
+        && (original.locked
+            || source_start <= original.start + 0.1
+            || source_start >= original.end - 0.1)
+    {
+        return Err(error("Choose an unlocked clip and a playhead inside it."));
+    }
+    let start = source_start + master_offset + offset;
+    let end = original.end + master_offset + offset;
+    if start < -0.001 || end > camera.meta.duration + 0.001 {
+        return Err(error("That camera does not cover the whole clip."));
+    }
+    let mut project = app.0.project.lock().expect("project lock");
+    if !project.files.iter().any(|f| f.id == camera.id)
+        || !project.files.iter().any(|f| f.id == reference.id)
+    {
+        return Err(error("A camera was removed while synchronizing."));
+    }
+    let index = project
+        .clips
+        .iter()
+        .position(|c| {
+            c.id == id
+                && c.file_id == original.file_id
+                && c.start == original.start
+                && c.end == original.end
+                && c.locked == original.locked
+        })
+        .ok_or_else(|| error("The clip changed. Synchronize it again."))?;
+    let mut switched_index = index;
+    if split.is_some() {
+        if project.clips.len() >= 50 {
+            return Err(error("The timeline already has 50 clips."));
+        }
+        let style = project.style();
+        for (i, clip) in project.clips.iter_mut().enumerate() {
+            clip.speed_override = Some(render::speed(clip, i, style));
+        }
+        let mut tail = project.clips[index].clone();
+        tail.id = Uuid::new_v4().to_string();
+        tail.transition = None;
+        project.clips[index].end = source_start;
+        switched_index += 1;
+        project.clips.insert(switched_index, tail);
+    }
+    let clip = &mut project.clips[switched_index];
+    clip.file_id = camera.id.clone();
+    clip.start = start.max(0.0);
+    clip.end = end.min(camera.meta.duration);
+    clip.crop = None;
+    clip.audio_reference = (camera.id != reference.id).then_some(crate::project::AudioReference {
+        file_id: reference.id,
+        offset: -offset,
+    });
+    let switched_id = clip.id.clone();
+    if split.is_some() {
+        let mut regions: Vec<_> = project
+            .privacy
+            .iter()
+            .filter(|r| r.clip_id.as_deref() == Some(id))
+            .map(|r| Region {
+                id: Uuid::new_v4().to_string(),
+                clip_id: Some(switched_id.clone()),
+                ..r.clone()
+            })
+            .collect();
+        project.privacy.append(&mut regions);
+    }
+    project.store_active_variant();
+    app.save(&project).map_err(error)?;
+    Ok(Json(
+        json!({"ok":true,"project":project_json(&project),"offset":offset,"clipId":switched_id}),
+    ))
+}
+
 async fn settings(State(app): State<App>, Json(update): Json<Value>) -> ApiResult {
     let mut project = app.0.project.lock().expect("project lock");
     apply_settings(&mut project, &update);
@@ -309,10 +690,140 @@ async fn settings(State(app): State<App>, Json(update): Json<Value>) -> ApiResul
     Ok(Json(json!({"ok":true,"project":project_json(&project)})))
 }
 
+async fn save_project_file(State(app): State<App>) -> Response {
+    let mut project = app.0.project.lock().expect("project lock").clone();
+    project.store_active_variant();
+    (
+        [(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=AutoCut-Project.autocut",
+        )],
+        Json(json!({"format":"autocut-project","version":1,"project":project})),
+    )
+        .into_response()
+}
+
+fn validate_timeline(project: &Project, clips: &[Clip]) -> bool {
+    let mut ids = std::collections::HashSet::new();
+    clips.len() <= 50
+        && clips.iter().all(|clip| {
+            ids.insert(&clip.id)
+                && !clip.id.is_empty()
+                && clip
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                && clip.start >= 0.0
+                && clip.end > clip.start
+                && project
+                    .files
+                    .iter()
+                    .any(|file| file.id == clip.file_id && clip.end <= file.meta.duration + 0.001)
+        })
+}
+
+async fn open_project_file(State(app): State<App>, Json(document): Json<Value>) -> ApiResult {
+    if document["format"] != "autocut-project" || document["version"] != 1 {
+        return Err(error("This is not a supported AutoCut project."));
+    }
+    let mut incoming: Project = serde_json::from_value(document["project"].clone())
+        .map_err(|e| error(format!("Could not read the project: {e}")))?;
+    let mut current = app.0.project.lock().expect("project lock");
+    let uploads = app
+        .0
+        .data
+        .join("uploads")
+        .canonicalize()
+        .map_err(|e| error(e.to_string()))?;
+    let mut ids = std::collections::HashSet::new();
+    for file in &mut incoming.files {
+        if !ids.insert(file.id.clone())
+            || file.id.is_empty()
+            || !file
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(error("The project contains an invalid source id."));
+        }
+        let path = file
+            .path
+            .canonicalize()
+            .map_err(|_| error(format!("Media missing: {}", file.name)))?;
+        if !path.is_file()
+            || (!path.starts_with(&uploads)
+                && !current.files.iter().any(|known| {
+                    known
+                        .path
+                        .canonicalize()
+                        .is_ok_and(|known_path| known_path == path)
+                }))
+        {
+            return Err(error(format!(
+                "Media is outside the AutoCut library: {}",
+                file.name
+            )));
+        }
+        if !file.meta.duration.is_finite() || file.meta.duration <= 0.0 {
+            return Err(error("The project contains invalid media metadata."));
+        }
+        file.path = path;
+    }
+    if !validate_timeline(&incoming, &incoming.clips)
+        || incoming.privacy.len() > 50
+        || incoming.variants.len() > 3
+        || incoming.variants.iter().any(|variant| {
+            ![30, 60, 120].contains(&variant.target)
+                || variant.privacy.len() > 50
+                || !validate_timeline(&incoming, &variant.clips)
+        })
+    {
+        return Err(error("The project contains an invalid timeline."));
+    }
+    for region in incoming.privacy.iter_mut().chain(
+        incoming
+            .variants
+            .iter_mut()
+            .flat_map(|variant| &mut variant.privacy),
+    ) {
+        region.id = Uuid::new_v4().to_string();
+    }
+    app.save(&incoming).map_err(error)?;
+    *current = incoming;
+    Ok(Json(json!({"ok":true,"project":project_json(&current)})))
+}
+
+async fn select_variant(State(app): State<App>, Json(body): Json<Value>) -> ApiResult {
+    let target = body["target"]
+        .as_u64()
+        .and_then(|seconds| u32::try_from(seconds).ok())
+        .ok_or_else(|| error("Choose a timeline variant."))?;
+    let mut project = app.0.project.lock().expect("project lock");
+    if !project.select_variant(target) {
+        return Err(error("Generate timeline variants first."));
+    }
+    app.save(&project).map_err(error)?;
+    Ok(Json(json!({"ok":true,"project":project_json(&project)})))
+}
+
 async fn remove_file(State(app): State<App>, RoutePath(id): RoutePath<String>) -> ApiResult {
     let mut project = app.0.project.lock().expect("project lock");
     project.files.retain(|f| f.id != id);
-    project.clips.retain(|c| c.file_id != id);
+    project.clips.retain(|c| {
+        c.file_id != id
+            && c.audio_reference
+                .as_ref()
+                .is_none_or(|audio| audio.file_id != id)
+    });
+    for variant in &mut project.variants {
+        variant.clips.retain(|c| {
+            c.file_id != id
+                && c.audio_reference
+                    .as_ref()
+                    .is_none_or(|audio| audio.file_id != id)
+        });
+    }
+    project.store_active_variant();
     app.save(&project).map_err(error)?;
     Ok(Json(json!({"ok":true})))
 }
@@ -390,6 +901,7 @@ async fn upload(State(app): State<App>, mut multipart: Multipart) -> ApiResult {
                     meta,
                     analysis,
                     analysis_error,
+                    transcript: vec![],
                 });
                 app.save(&project).map_err(error)?;
                 results.push(json!({"ok":true,"id":id,"name":name}));
@@ -405,7 +917,10 @@ async fn upload(State(app): State<App>, mut multipart: Multipart) -> ApiResult {
 
 async fn auto_edit(State(app): State<App>, Json(update): Json<Value>) -> ApiResult {
     let mut draft = app.0.project.lock().expect("project lock").clone();
+    let baseline = serde_json::to_value(&draft).map_err(|e| error(e.to_string()))?;
     apply_settings(&mut draft, &update);
+    let variants =
+        update["variants"].as_bool().unwrap_or(false) || draft.clips.iter().any(|clip| clip.locked);
     if draft.files.is_empty() {
         return Err(error("Import footage first."));
     }
@@ -425,7 +940,14 @@ async fn auto_edit(State(app): State<App>, Json(update): Json<Value>) -> ApiResu
             );
             file.analysis_error.clear();
         }
-        draft.auto_edit();
+        if variants {
+            let selected = draft.active_variant.unwrap_or(30);
+            draft.build_variants();
+            draft.active_variant = None;
+            draft.select_variant(selected);
+        } else {
+            draft.auto_edit();
+        }
         Ok(draft)
     })
     .await
@@ -433,20 +955,15 @@ async fn auto_edit(State(app): State<App>, Json(update): Json<Value>) -> ApiResu
     .map_err(error)?;
 
     let mut project = app.0.project.lock().expect("project lock");
-    if !project
-        .files
-        .iter()
-        .map(|f| &f.id)
-        .eq(analyzed.files.iter().map(|f| &f.id))
-    {
+    if serde_json::to_value(&*project).map_err(|e| error(e.to_string()))? != baseline {
         return Err(error(
-            "Footage changed during analysis. Run Auto Edit again.",
+            "The project changed during analysis. Run Auto Edit again.",
         ));
     }
+    app.save(&analyzed).map_err(error)?;
     *project = analyzed;
-    app.save(&project).map_err(error)?;
     let value = project_json(&project);
-    let seconds: f64 = project.clips.iter().map(|c| c.end - c.start).sum();
+    let seconds = render::duration(&project.clips, project.style());
     Ok(Json(
         json!({"ok":true,"project":value,"timeline":{"clips":value["clips"],"totalDuration":seconds}}),
     ))
@@ -456,19 +973,11 @@ async fn timeline(State(app): State<App>, Json(update): Json<Value>) -> ApiResul
     let clips: Vec<Clip> =
         serde_json::from_value(update["clips"].clone()).map_err(|e| error(e.to_string()))?;
     let mut project = app.0.project.lock().expect("project lock");
-    if clips.len() > 50
-        || clips.iter().any(|clip| {
-            clip.start < 0.0
-                || clip.end <= clip.start
-                || !project
-                    .files
-                    .iter()
-                    .any(|f| f.id == clip.file_id && clip.end <= f.meta.duration + 0.001)
-        })
-    {
+    if !validate_timeline(&project, &clips) {
         return Err(error("The timeline contains an invalid source or trim."));
     }
     project.clips = clips;
+    project.store_active_variant();
     app.save(&project).map_err(error)?;
     Ok(Json(
         json!({"ok":true,"timeline":{"clips":project_json(&project)["clips"]}}),
@@ -483,92 +992,165 @@ async fn privacy(State(app): State<App>, Json(update): Json<Value>) -> ApiResult
     }
     let mut project = app.0.project.lock().expect("project lock");
     project.privacy = regions;
+    project.store_active_variant();
     app.save(&project).map_err(error)?;
     Ok(Json(json!({"ok":true})))
 }
 
 async fn preview(State(app): State<App>) -> ApiResult {
-    start_render(app, true, true)
+    start_render(app, true, true, None)
 }
 async fn export(State(app): State<App>, Json(body): Json<Value>) -> ApiResult {
-    start_render(app, false, body["draft"].as_bool().unwrap_or(false))
+    let aspect = body["aspect"]
+        .as_str()
+        .filter(|aspect| ["16:9", "9:16", "1:1"].contains(aspect));
+    start_render(app, false, body["draft"].as_bool().unwrap_or(false), aspect)
 }
 
-fn start_render(app: App, preview: bool, draft: bool) -> ApiResult {
-    let project = app.0.project.lock().expect("project lock").clone();
-    if project.clips.is_empty() {
+fn start_render(app: App, preview: bool, draft: bool, aspect: Option<&str>) -> ApiResult {
+    let mut project = app.0.project.lock().expect("project lock").clone();
+    if let Some(aspect) = aspect {
+        project.aspect = aspect.into();
+    }
+    enqueue_render(app, project, preview, draft)
+}
+
+async fn batch_export(State(app): State<App>, Json(body): Json<Value>) -> ApiResult {
+    let source = app.0.project.lock().expect("project lock").clone();
+    let formats = body["formats"]
+        .as_array()
+        .filter(|items| (1..=3).contains(&items.len()))
+        .ok_or_else(|| error("Choose one to three output formats."))?;
+    let mut aspects = std::collections::HashSet::new();
+    let mut renders = Vec::new();
+    for format in formats {
+        let aspect = format["aspect"]
+            .as_str()
+            .filter(|aspect| ["16:9", "9:16", "1:1"].contains(aspect))
+            .ok_or_else(|| error("Invalid output aspect ratio."))?;
+        if !aspects.insert(aspect) {
+            return Err(error("Each aspect ratio can be queued once."));
+        }
+        let mut project = source.clone();
+        project.aspect = aspect.into();
+        project.export_subtitles = format["subtitles"].as_bool().unwrap_or(false);
+        project.export_center_crop = format["centerCrop"].as_bool().unwrap_or(false);
+        if project.export_center_crop {
+            for clip in &mut project.clips {
+                clip.crop = None;
+            }
+        }
+        renders.push((project, false, false));
+    }
+    let ids = queue(app, renders)?;
+    Ok(Json(json!({"ok":true,"jobIds":ids})))
+}
+
+fn enqueue_render(app: App, project: Project, preview: bool, draft: bool) -> ApiResult {
+    let ids = queue(app, vec![(project, preview, draft)])?;
+    Ok(Json(json!({"ok":true,"jobId":ids[0]})))
+}
+
+fn queue(
+    app: App,
+    renders: Vec<(Project, bool, bool)>,
+) -> Result<Vec<String>, (StatusCode, Json<Value>)> {
+    if renders
+        .iter()
+        .any(|(project, _, _)| project.clips.is_empty())
+    {
         return Err(error("Create a timeline first."));
     }
-    let id = Uuid::new_v4().to_string();
+    let ids: Vec<_> = renders.iter().map(|_| Uuid::new_v4().to_string()).collect();
     {
         let mut jobs = app.0.jobs.lock().expect("job lock");
-        if jobs.values().any(|job| job.status == "running") {
+        if jobs
+            .values()
+            .any(|job| matches!(job.status, "running" | "queued"))
+        {
             return Err(error("A render is already running."));
         }
         if jobs.len() >= 128 {
-            jobs.retain(|_, job| job.status == "running");
+            jobs.clear();
         }
-        jobs.insert(id.clone(), Job::default());
+        for id in &ids {
+            jobs.insert(
+                id.clone(),
+                Job {
+                    status: "queued",
+                    ..Default::default()
+                },
+            );
+        }
     }
-    let job_id = id.clone();
+    let queued = ids.clone();
     tokio::task::spawn_blocking(move || {
-        let name = format!("autocut-{}.mp4", &job_id[..8]);
-        let dir = if preview { "previews" } else { "exports" };
-        let target = app.0.data.join(dir).join(&name);
-        let result = render::render(&app.0.tools, &project, &target, draft, |ratio, encoder| {
-            if let Some(job) = app.0.jobs.lock().expect("job lock").get_mut(&job_id) {
-                job.percent = (ratio * 100.0) as u8;
-                job.encoder = encoder.into();
-            }
-        })
-        .and_then(|encoded| Ok((encoded, app.0.tools.probe(&target)?)));
-        let mut jobs = app.0.jobs.lock().expect("job lock");
-        let job = jobs.get_mut(&job_id).expect("running job");
-        match result {
-            Ok((encoded, meta)) => {
-                job.status = "done";
-                job.percent = 100;
-                job.output = if preview {
-                    format!("/media/previews/{name}")
-                } else {
-                    format!("/exports/{name}")
-                };
-                job.file_name = name.clone();
-                job.encoder = encoded.encoder.into();
-                job.decoder = encoded.decoder.into();
-                job.diagnostics = encoded.diagnostics;
-                job.width = meta.width;
-                job.height = meta.height;
-                job.duration = meta.duration;
-                job.size = std::fs::metadata(&target).map_or(0, |m| m.len());
-                if !preview {
-                    let mut current = app.0.project.lock().expect("project lock");
-                    current.exports.insert(
-                        0,
-                        Export {
-                            file_name: name,
-                            encoder: job.encoder.clone(),
-                            duration: job.duration,
-                            size: job.size,
-                            preset: project.preset,
-                            aspect: project.aspect,
-                            draft,
-                        },
-                    );
-                    current.exports.truncate(25);
-                    if let Err(e) = app.save(&current) {
-                        job.diagnostics
-                            .push(format!("Could not save export history: {e}"));
-                    }
-                }
-            }
-            Err(e) => {
-                job.status = "failed";
-                job.error = e;
-            }
+        for (job_id, (project, preview, draft)) in queued.into_iter().zip(renders) {
+            run_render(&app, job_id, project, preview, draft);
         }
     });
-    Ok(Json(json!({"ok":true,"jobId":id})))
+    Ok(ids)
+}
+
+fn run_render(app: &App, job_id: String, project: Project, preview: bool, draft: bool) {
+    if let Some(job) = app.0.jobs.lock().expect("job lock").get_mut(&job_id) {
+        job.status = "running";
+    }
+    let name = format!("autocut-{}.mp4", &job_id[..8]);
+    let dir = if preview { "previews" } else { "exports" };
+    let target = app.0.data.join(dir).join(&name);
+    let result = render::render(&app.0.tools, &project, &target, draft, |ratio, encoder| {
+        if let Some(job) = app.0.jobs.lock().expect("job lock").get_mut(&job_id) {
+            job.percent = (ratio * 100.0) as u8;
+            job.encoder = encoder.into();
+        }
+    })
+    .and_then(|encoded| Ok((encoded, app.0.tools.probe(&target)?)));
+    let mut jobs = app.0.jobs.lock().expect("job lock");
+    let job = jobs.get_mut(&job_id).expect("running job");
+    match result {
+        Ok((encoded, meta)) => {
+            job.status = "done";
+            job.percent = 100;
+            job.output = if preview {
+                format!("/media/previews/{name}")
+            } else {
+                format!("/exports/{name}")
+            };
+            job.file_name = name.clone();
+            job.encoder = encoded.encoder.into();
+            job.decoder = encoded.decoder.into();
+            job.diagnostics = encoded.diagnostics;
+            job.width = meta.width;
+            job.height = meta.height;
+            job.duration = meta.duration;
+            job.size = std::fs::metadata(&target).map_or(0, |m| m.len());
+            if !preview {
+                let mut current = app.0.project.lock().expect("project lock");
+                current.exports.insert(
+                    0,
+                    Export {
+                        file_name: name,
+                        encoder: job.encoder.clone(),
+                        duration: job.duration,
+                        size: job.size,
+                        preset: project.preset,
+                        aspect: project.aspect,
+                        draft,
+                    },
+                );
+                current.exports.truncate(25);
+                if let Err(e) = app.save(&current) {
+                    job.diagnostics
+                        .push(format!("Could not save export history: {e}"));
+                }
+            }
+        }
+        Err(e) => {
+            job.status = "failed";
+            job.error = e;
+        }
+    }
 }
 
 async fn job(State(app): State<App>, RoutePath(id): RoutePath<String>) -> ApiResult {

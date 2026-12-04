@@ -285,3 +285,33 @@ input[type="range"] { accent-color: var(--accent); height: 18px; }
   .layout { grid-template-columns: 250px 1fr; }
   .panel-right { display: none; }
 }
+
+/* Playback and project tools inherit the original editor colors. */
+.transport, .variant-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+}
+.transport input[type="range"] { flex: 1 1 125px; width: auto; }
+.transport .mono { white-space: nowrap; }
+.transport select { width: auto; }
+.variant-bar { padding: 0 0 8px; }
+.variant-bar[hidden] { display: none; }
+.variant-bar [aria-pressed="true"], #ceLock[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.clip.is-locked .c-idx { color: var(--amber); }
+.timeline-actions, .topbar-status { flex-wrap: wrap; }
+#saveProject { text-decoration: none; }
+.batch-options { margin-bottom: 10px; }
+.batch-options label, #batchStatus { display: block; margin-top: 6px; }
+#batchStatus { white-space: pre-line; }
+.transcript-panel { flex: 0 0 auto; }
+.transcript-tools, .transcript-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.transcript-tools select, .transcript-tools input[type="search"] { flex: 1 1 110px; width: auto; }
+.transcript-row span { flex: 1 1 100px; white-space: pre-line; }
+#transcriptList { max-height: 220px; overflow: auto; margin-top: 8px; }
+.batch-format { margin: 6px 0; border: 1px solid var(--border); border-radius: 6px; }
+.batch-format legend label { margin: 0; }
+.panel-center { overflow-y: auto; }
+#batchCompact:not([hidden]) { flex: 0 0 auto; }

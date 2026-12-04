@@ -31,6 +31,7 @@ pub struct Metadata {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Source {
+    pub transcript: Vec<Cue>,
     pub analysis_error: String,
     pub id: String,
     pub name: String,
@@ -70,6 +71,51 @@ pub struct Clip {
     pub start: f64,
     pub end: f64,
     pub transition: Option<Transition>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub crop: Option<Crop>,
+    #[serde(default)]
+    pub audio_reference: Option<AudioReference>,
+    #[serde(default)]
+    pub speed_override: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Crop {
+    #[serde(default)]
+    pub keyframes: Vec<CropPoint>,
+    pub start_x: f64,
+    pub end_x: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CropPoint {
+    pub at: f64,
+    pub x: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioReference {
+    pub file_id: String,
+    pub offset: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Cue {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Variant {
+    pub target: u32,
+    pub clips: Vec<Clip>,
+    pub privacy: Vec<Region>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -122,6 +168,12 @@ pub struct Project {
     pub encoding: Encoding,
     pub files: Vec<Source>,
     pub clips: Vec<Clip>,
+    pub variants: Vec<Variant>,
+    pub active_variant: Option<u32>,
+    #[serde(skip)]
+    pub export_subtitles: bool,
+    #[serde(skip)]
+    pub export_center_crop: bool,
     pub privacy: Vec<Region>,
     pub exports: Vec<Export>,
 }
@@ -137,6 +189,10 @@ impl Default for Project {
             encoding: Encoding::Auto,
             files: vec![],
             clips: vec![],
+            variants: vec![],
+            active_variant: None,
+            export_subtitles: false,
+            export_center_crop: false,
             privacy: vec![],
             exports: vec![],
         }
@@ -204,6 +260,12 @@ impl Project {
     }
 
     pub fn auto_edit(&mut self) {
+        self.clips = self.candidate_clips(None);
+        self.active_variant = None;
+        self.privacy.retain(|region| region.clip_id.is_none());
+    }
+
+    fn candidate_clips(&self, target: Option<u32>) -> Vec<Clip> {
         let style = self.style();
         let mut candidates = Vec::new();
         for file in &self.files {
@@ -244,13 +306,21 @@ impl Project {
                     if duration < style.min_clip {
                         continue;
                     }
+                    let pacing = target.map_or(style.target_clip, |seconds| {
+                        style
+                            .target_clip
+                            .max(seconds as f64 / 35.0)
+                            .min(style.max_clip)
+                    });
                     let pieces = if duration <= style.max_clip {
                         1
                     } else {
-                        (duration / style.target_clip).ceil() as usize
+                        (duration / pacing).ceil() as usize
                     };
                     let length = duration / pieces as f64;
-                    for piece in 0..pieces.min(200) {
+                    let samples = pieces.min(200);
+                    for sample in 0..samples {
+                        let piece = sample * pieces / samples;
                         let from = start + length * piece as f64;
                         candidates.push((
                             file,
@@ -283,12 +353,14 @@ impl Project {
         let per_file = budget.div_ceil(source_count);
         candidates.sort_by(|a, b| b.3.total_cmp(&a.3));
         let mut selected = std::collections::HashMap::new();
-        candidates.retain(|entry| {
-            let count = selected.entry(&entry.0.id).or_insert(0);
-            *count += 1;
-            *count <= per_file
-        });
-        candidates.truncate(budget);
+        if target.is_none() {
+            candidates.retain(|entry| {
+                let count = selected.entry(&entry.0.id).or_insert(0);
+                *count += 1;
+                *count <= per_file
+            });
+            candidates.truncate(budget);
+        }
         match self.order.as_str() {
             "score" => candidates.sort_by(|a, b| b.3.total_cmp(&a.3)),
             "shortest" => candidates.sort_by(|a, b| (a.2 - a.1).total_cmp(&(b.2 - b.1))),
@@ -307,9 +379,9 @@ impl Project {
                 });
             }
         }
-        self.clips = candidates
+        candidates
             .into_iter()
-            .take(self.max_clips.clamp(1, 50))
+            .take(if target.is_some() { usize::MAX } else { budget })
             .enumerate()
             .map(|(index, (file, start, end, _))| Clip {
                 id: format!("clip-{index}"),
@@ -317,9 +389,106 @@ impl Project {
                 start,
                 end,
                 transition: (index > 0).then(|| style.transition.clone()),
+                locked: false,
+                crop: None,
+                audio_reference: None,
+                speed_override: None,
+            })
+            .collect()
+    }
+
+    pub fn build_variants(&mut self) {
+        let locked: Vec<_> = self
+            .clips
+            .iter()
+            .filter(|clip| clip.locked)
+            .cloned()
+            .collect();
+        self.variants = [30, 60, 120]
+            .into_iter()
+            .map(|target| {
+                let mut clips = locked.clone();
+                for mut candidate in self.candidate_clips(Some(target)) {
+                    if clips.len() >= 50
+                        || crate::render::duration(&clips, self.style()) >= target as f64 - 0.02
+                    {
+                        break;
+                    }
+                    if locked.iter().any(|clip| {
+                        clip.file_id == candidate.file_id
+                            && clip.start < candidate.end
+                            && candidate.start < clip.end
+                    }) {
+                        continue;
+                    }
+                    candidate.id = uuid::Uuid::new_v4().to_string();
+                    candidate.transition = if clips.is_empty() {
+                        None
+                    } else {
+                        Some(self.style().transition.clone())
+                    };
+                    clips.push(candidate);
+                    if crate::render::duration(&clips, self.style()) > target as f64 {
+                        let last = clips.len() - 1;
+                        let original_end = clips[last].end;
+                        let mut lo = clips[last].start + 0.05;
+                        let mut hi = original_end;
+                        if lo >= hi {
+                            break;
+                        }
+                        for _ in 0..22 {
+                            let mid = (lo + hi) / 2.0;
+                            clips[last].end = mid;
+                            if crate::render::duration(&clips, self.style()) > target as f64 {
+                                hi = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                        clips[last].end = lo;
+                        break;
+                    }
+                }
+                let privacy = self
+                    .privacy
+                    .iter()
+                    .filter(|region| {
+                        region
+                            .clip_id
+                            .as_ref()
+                            .is_none_or(|id| clips.iter().any(|clip| clip.id == *id))
+                    })
+                    .cloned()
+                    .collect();
+                Variant {
+                    target,
+                    clips,
+                    privacy,
+                }
             })
             .collect();
-        self.privacy.retain(|region| region.clip_id.is_none());
+    }
+
+    pub fn store_active_variant(&mut self) {
+        if let Some(variant) = self
+            .variants
+            .iter_mut()
+            .find(|v| Some(v.target) == self.active_variant)
+        {
+            variant.clips.clone_from(&self.clips);
+            variant.privacy.clone_from(&self.privacy);
+        }
+    }
+
+    pub fn select_variant(&mut self, target: u32) -> bool {
+        self.store_active_variant();
+        let Some(variant) = self.variants.iter().find(|v| v.target == target) else {
+            return false;
+        };
+        self.clips.clone_from(&variant.clips);
+        self.privacy.clone_from(&variant.privacy);
+        self.active_variant = Some(target);
+        true
     }
 }
 
@@ -358,6 +527,52 @@ mod tests {
                 .iter()
                 .all(|clip| clip.transition.is_some())
         );
+    }
+
+    #[test]
+    fn builds_three_durations_from_long_footage_without_changing_locks() {
+        let mut project = Project {
+            files: vec![Source {
+                id: "long".into(),
+                meta: Metadata {
+                    duration: 3600.0,
+                    ..Default::default()
+                },
+                analysis: Some(Analysis::default()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        project.auto_edit();
+        project.clips[0].locked = true;
+        let (id, start, end) = (
+            project.clips[0].id.clone(),
+            project.clips[0].start,
+            project.clips[0].end,
+        );
+        project.privacy = vec![Region {
+            clip_id: Some(id.clone()),
+            ..Default::default()
+        }];
+        project.build_variants();
+        assert_eq!(project.variants.len(), 3);
+        for variant in &project.variants {
+            let duration = crate::render::duration(&variant.clips, project.style());
+            assert!(
+                (duration - variant.target as f64).abs() <= 0.05,
+                "{duration}"
+            );
+            assert!(variant.clips.iter().any(|clip| clip.id == id
+                && clip.locked
+                && clip.start == start
+                && clip.end == end));
+            assert_eq!(variant.privacy.len(), 1);
+        }
+        assert!(project.select_variant(60));
+        project.clips[0].locked = false;
+        assert!(project.select_variant(30));
+        assert!(project.select_variant(60));
+        assert!(!project.clips[0].locked);
     }
 
     #[test]
